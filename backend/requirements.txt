@@ -1,7 +1,4 @@
---extra-index-url https://download.pytorch.org/whl/cpu
-torch==2.6.0+cpu
-sentence-transformers==3.4.1
-transformers==4.49.0
+
 faiss-cpu==1.10.0
 numpy==1.26.4
 fastapi==0.115.11

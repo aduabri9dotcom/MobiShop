@@ -1,13 +1,19 @@
+
 import os
 import json
 from pathlib import Path
+
 import faiss
+import numpy as np
 from docx import Document
 from openai import OpenAI
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
-from sentence_transformers import SentenceTransformer
+
+# ==========================================
+# 1. НАСТРОЙКА PROXYAPI
+# ==========================================
 
 client = OpenAI(
     api_key=os.environ["PROXYAPI_KEY"],
@@ -15,9 +21,16 @@ client = OpenAI(
     timeout=60.0
 )
 
-MODEL = "gpt-4o-mini"
+embedding_client = OpenAI(
+    api_key=os.environ["PROXYAPI_KEY"],
+    base_url="https://api.proxyapi.ru/v1",
+    timeout=60.0
+)
 
-print("✅ ProxyAPI настроен")
+MODEL = "gpt-4o-mini"
+EMBEDDING_MODEL = "openai/text-embedding-3-small"
+
+print("ProxyAPI настроен", flush=True)
 
 # ==========================================
 # 2. ЗАГРУЗКА БАЗЫ ЗНАНИЙ
@@ -33,7 +46,6 @@ paragraphs = [
     if p.text.strip()
 ]
 
-# Добавляем содержимое таблиц, если они есть
 for table in document.tables:
     for row in table.rows:
         row_text = " | ".join(
@@ -48,8 +60,8 @@ knowledge_text = "\n".join(paragraphs)
 if not knowledge_text.strip():
     raise ValueError("Документ не содержит текста")
 
-print(f"✅ База знаний загружена: {file_name}")
-print(f"Количество символов: {len(knowledge_text)}")
+print(f"База знаний загружена: {file_name}", flush=True)
+print(f"Количество символов: {len(knowledge_text)}", flush=True)
 
 # ==========================================
 # 3. РАЗДЕЛЕНИЕ НА ФРАГМЕНТЫ
@@ -82,24 +94,38 @@ def split_into_chunks(paragraphs, max_chars=1200, overlap=250):
 
 chunks = split_into_chunks(paragraphs)
 
-print(f"✅ Создано фрагментов: {len(chunks)}")
+print(f"Создано фрагментов: {len(chunks)}", flush=True)
 
 # ==========================================
 # 4. СОЗДАНИЕ ВЕКТОРНОГО ИНДЕКСА
 # ==========================================
 
-print("⏳ Загружаю модель для семантического поиска...")
+def get_embeddings(texts):
 
-embedding_model = SentenceTransformer(
-    "intfloat/multilingual-e5-small"
-)
+    response = embedding_client.embeddings.create(
+        model=EMBEDDING_MODEL,
+        input=texts,
+        encoding_format="float"
+    )
 
-embeddings = embedding_model.encode(
-    ["passage: " + chunk for chunk in chunks],
-    normalize_embeddings=True,
-    show_progress_bar=True,
-    convert_to_numpy=True
-).astype("float32")
+    ordered_data = sorted(
+        response.data,
+        key=lambda item: item.index
+    )
+
+    vectors = np.array(
+        [item.embedding for item in ordered_data],
+        dtype="float32"
+    )
+
+    faiss.normalize_L2(vectors)
+
+    return vectors
+
+
+print("Создаю эмбеддинги через ProxyAPI...", flush=True)
+
+embeddings = get_embeddings(chunks)
 
 dimension = embeddings.shape[1]
 
@@ -107,7 +133,6 @@ index = faiss.IndexFlatIP(dimension)
 
 index.add(embeddings)
 
-# Сохраняем индекс и фрагменты
 index_dir = Path(__file__).resolve().parent / "mobishop_kb"
 index_dir.mkdir(exist_ok=True)
 
@@ -128,7 +153,7 @@ with open(
         indent=2
     )
 
-print("✅ Векторный индекс mobishop_kb создан")
+print("Векторный индекс mobishop_kb создан", flush=True)
 
 # ==========================================
 # 5. СИСТЕМНЫЙ ПРОМПТ
@@ -195,11 +220,7 @@ FALLBACK = (
 
 def search_knowledge_base(question, top_k=8):
 
-    query_embedding = embedding_model.encode(
-        ["query: " + question],
-        normalize_embeddings=True,
-        convert_to_numpy=True
-    ).astype("float32")
+    query_embedding = get_embeddings([question])
 
     scores, indices = index.search(
         query_embedding,
@@ -274,7 +295,14 @@ app = FastAPI(
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[origin.strip() for origin in os.getenv("ALLOWED_ORIGINS", "https://mobi-shop-nu.vercel.app,http://localhost:5173,http://127.0.0.1:5173").split(",") if origin.strip()],
+    allow_origins=[
+        origin.strip()
+        for origin in os.getenv(
+            "ALLOWED_ORIGINS",
+            "https://mobi-shop-nu.vercel.app,http://localhost:5173,http://127.0.0.1:5173"
+        ).split(",")
+        if origin.strip()
+    ],
     allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"]
@@ -330,10 +358,13 @@ def chat(request: QuestionRequest):
 
     except Exception as e:
 
-        print("Ошибка обработки запроса:", type(e).__name__)
+        print(
+            "Ошибка обработки запроса:",
+            type(e).__name__,
+            flush=True
+        )
 
         raise HTTPException(
             status_code=502,
             detail="Не удалось получить ответ от AI. Попробуйте позже."
         )
-
